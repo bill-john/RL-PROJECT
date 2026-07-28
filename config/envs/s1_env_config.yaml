@@ -1,25 +1,64 @@
 env_cfg:
-  num_actions: 4
-  max_throttle: 1.0
-  max_roll_rate: 15.0
-  max_pitch_rate: 15.0 
-  max_yaw_rate: 5.0
+  # Policy action (normalized actor output):
+  #   [raw_collective_thrust, raw_q_w, raw_q_x, raw_q_y, raw_q_z]
+  # It is decoded to a PX4 attitude setpoint q_d=[w,x,y,z] and normalized
+  # collective thrust u.  PX4's body-FRD representation is [0, 0, -u].
+  action_interface: px4_attitude_v1
+  # v4 extends schema v3 with sin/cos of commanded yaw error. This makes yaw a
+  # real waypoint command without introducing a discontinuity at +/-pi.
+  policy_schema_version: 4
+  policy_control_rate_hz: 100.0
+  quaternion_order: wxyz
+  world_body_frames: ENU_FLU
+  num_actions: 5
+  min_collective_thrust: 0.0
+  max_collective_thrust: 1.0
+  # raw_thrust=0 is nominal hover, -1 is minimum and +1 is maximum.
+  thrust_action_mapping: hover_centered
+  quaternion_identity_bias: 1.0
+  # Shared training/deployment hard cone for the desired body-Z axis.
+  max_desired_tilt_deg: 25.0
+
+  # Warm-start teacher only. A bounded desired-velocity field is augmented by
+  # coordinate-free cable-direction feedback and nonlinear centripetal
+  # compensation, then mapped to a full reduced-attitude quaternion.
+  teacher_control:
+    velocity_gain_xy: 1.0
+    max_velocity_xy: 1.3
+    acceleration_gain_xy: 1.2
+    max_acceleration_xy: 1.4
+    geometric_cable_gain: 20.0
+    geometric_cable_rate_gain: 7.0
+    centripetal_compensation_scale: 1.0
+    # Observation-compatible nominal m_vehicle/(m_vehicle+m_payload). Actual
+    # total-mass/motor changes are handled by the measured hover estimate.
+    nominal_vehicle_mass_fraction: 0.82
 
   # termination
-  termination_if_roll_greater_than: 180  # degree
-  termination_if_pitch_greater_than: 180
+  termination_if_roll_greater_than: 85  # degree
+  termination_if_pitch_greater_than: 85
   termination_if_close_to_ground: 0.1
   termination_if_x_greater_than: 3.0
   termination_if_y_greater_than: 3.0
-  termination_if_z_greater_than: 2.0
+  # A 1.5 m cable keeps the payload at the nominal start height by lifting the
+  # vehicle reference height.  Allow that longer-frame configuration headroom.
+  termination_if_z_greater_than: 3.0
   termination_cable_angle_threshold: 1.571
 
   base_init_pos: [0.0, 0.0, 1.0]
   base_init_quat: [1.0, 0.0, 0.0, 0.0]
   episode_length_s: 15.0
-  at_target_threshold: 0.5
+  # A waypoint is the desired payload position. It changes only after the
+  # payload is both close to it and settled, preventing fly-through arrivals.
+  at_target_threshold: 0.15
+  at_target_payload_speed_threshold: 0.15
+  at_target_swing_angle_deg: 5.0
+  at_target_swing_rate_threshold: 0.2
+  at_target_yaw_error_deg: 8.0
+  at_target_hold_time_s: 0.25
   resampling_time_s: 3.0
   simulate_action_latency: True
+  policy_action_history_steps: 4
   clip_actions: 1.0
   cable_length: 0.48
   num_of_dofs: 63
@@ -30,30 +69,261 @@ env_cfg:
   max_visualize_FPS: 60 
   TWR_max: 3.5
 
+  # PX4 v1.14 multicopter attitude/rate controller defaults.  The simulation
+  # runs these loops before its Quad-X motor allocation; real deployment sends
+  # q_d and u to PX4 and therefore uses the flight controller's tuned values.
+  px4_control:
+    attitude_p: [6.5, 6.5, 2.8]
+    yaw_weight: 0.4
+    rate_limits_deg_s: [220.0, 220.0, 200.0]
+    # PX4's controller structure is retained, but the gains are identified for
+    # this Genesis actuator/inertia model at 100 Hz. Copying airframe defaults
+    # directly made the D term rail alternate motor pairs every step.
+    rate_p: [0.04, 0.04, 0.08]
+    rate_i: [0.01, 0.01, 0.02]
+    rate_d: [0.0002, 0.0002, 0.0]
+    rate_ff: [0.0, 0.0, 0.0]
+    integrator_limits: [0.30, 0.30, 0.30]
+
+  # Per-environment, per-episode dynamics randomization.  The actor does not
+  # observe these values; the critic receives them as privileged inputs.
+  domain_randomization:
+    enabled: true
+    # The ranges below cover 250--550 mm class airframes.  KV by itself does
+    # not determine thrust without a propeller and battery; motor_strength
+    # models that static propulsion sizing while motor_kv affects response.
+    vehicle_mass_range: [0.20, 0.85]       # kg; URDF nominal is 0.300
+    # Base-link rotational inertia scale, introduced only after all payload
+    # mass-change stages pass. Mass and inertia remain independent variables.
+    vehicle_inertia_scale_range: [0.35, 5.00]
+    payload_mass_range: [0.05, 0.30]       # kg
+    cable_length_range: [0.20, 1.50]       # m
+    wheelbase_range_m: [0.25, 0.55]        # diagonal motor-to-motor distance
+    nominal_wheelbase_m: 0.22627417        # current URDF Quad-X diagonal
+    motor_kv_range: [960.0, 2550.0]
+    nominal_motor_kv: 1700.0
+    motor_strength_range: [0.65, 1.70]     # matched prop/battery thrust scale
+    per_motor_strength_range: [0.85, 1.15] # zero-mean rotor imbalance
+    motor_time_constant_range: [0.0, 0.06] # seconds before KV response scaling
+    action_latency_steps_range: [0, 3]     # at 100 Hz; covered by four-action history
+    # At high mass the sampled propulsion is raised as needed to retain hover
+    # reserve. This avoids physically impossible heavy/underpowered samples.
+    maximum_hover_thrust: 0.70
+    # generalization=0 reproduces the established training domain. The final
+    # curriculum factor expands each interval to the ranges above.
+    generalization_baseline_ranges:
+      vehicle_mass_range: [0.25, 0.38]
+      vehicle_inertia_scale_range: [0.75, 1.30]
+      payload_mass_range: [0.045, 0.110]
+      cable_length_range: [0.40, 0.56]
+      motor_strength_range: [0.90, 1.10]
+      per_motor_strength_range: [0.97, 1.03]
+      motor_time_constant_range: [0.0, 0.03]
+      action_latency_steps_range: [0, 2]
+      wheelbase_range_m: [0.22627417, 0.22627417]
+      motor_kv_range: [1700.0, 1700.0]
+    # Recovery randomization is introduced only after nominal waypoint control
+    # is solved. A tilted articulation also creates a small initial cable swing.
+    initial_state_randomization:
+      position_offset_max_m: [0.15, 0.15, 0.10]
+      attitude_max_deg: [10.0, 10.0, 20.0]
+    # Keep old competencies in the on-policy distribution and deliberately
+    # exercise parameter boundaries instead of relying on rare uniform draws.
+    easy_episode_fraction: 0.15
+    nominal_episode_fraction: 0.15
+    boundary_episode_fraction: 0.15
+    easy_command_factor: 0.25
+    # Change the real payload mass during an episode. The policy is not
+    # given the new mass: it experiences the drop after loading and the climb
+    # after unloading, while its hover-thrust center catches up online.
+    inflight_payload_mass_change:
+      enabled: true
+      episode_probability: 0.85
+      first_event_time_range_s: [3.0, 8.0]
+      event_interval_range_s: [3.0, 6.0]
+      step_range_kg: [0.015, 0.080]
+      max_events_per_episode: 2
+    hover_thrust_estimator:
+      enabled: true
+      initial_error_range: [-0.020, 0.020]
+      min: 0.12
+      max: 0.65
+      time_constant: 1.0
+      accel_time_constant: 0.25
+      accel_noise_std: 0.15
+      max_rate: 0.10
+      innovation_limit: 0.15
+      max_vertical_speed: 3.0
+      max_vertical_acceleration: 8.0
+      min_update_thrust: 0.12
+      max_update_thrust: 0.75
+
+  # Learn stable hover and nearby payload motion first. One curriculum step is
+  # one vectorized 100 Hz environment step: 100 PPO iterations = 10k steps.
+  curriculum:
+    enabled: true
+    mode: performance
+    # Difficulty advances only after the current frontier is solved. Each
+    # physical uncertainty has its own stage; this prevents simultaneous shifts.
+    stage_order:
+      - command
+      - initial_state
+      - vehicle_mass
+      - payload_mass
+      - motor_strength
+      - cable_length
+      - latency
+      - mass_change
+      - inertia
+      - generalization
+    initial_factors:
+      command: 0.0
+      initial_state: 0.0
+      vehicle_mass: 0.0
+      payload_mass: 0.0
+      motor_strength: 0.0
+      cable_length: 0.0
+      latency: 0.0
+      mass_change: 0.0
+      inertia: 0.0
+      generalization: 0.0
+    minimum_iterations_before_advance: 80
+    episodes_per_evaluation: 256
+    consecutive_passes: 2
+    factor_step: 0.20
+    grace_evaluations_after_change: 1
+    advance_thresholds:
+      # Episode-wide RMSE includes the necessary transit between waypoints, so
+      # a single absolute threshold incorrectly blocks larger command stages.
+      # The schedule below is calibrated from the completed 0.0--0.6 stages.
+      max_tracking_rmse_m: 0.65
+      min_settled_waypoints: 3.00
+      max_termination_rate: 0.03
+      max_mean_yaw_error_deg: 12.0
+    command_rmse_threshold_schedule:
+      intercept_m: 0.25
+      slope_m: 0.40
+      minimum_m: 0.25
+      maximum_m: 0.65
+    rollback_thresholds:
+      max_tracking_rmse_m: 0.85
+      min_settled_waypoints: 0.50
+      max_termination_rate: 0.10
+      max_mean_yaw_error_deg: 25.0
+      consecutive_failures: 3
+      factor_step: 0.20
+    # Time schedules remain as a backwards-compatible fallback when mode=time.
+    command_warmup_steps: 8000
+    command_ramp_steps: 12000
+    domain_warmup_steps: 24000
+    domain_ramp_steps: 24000
+    mass_change_warmup_steps: 52000
+    mass_change_ramp_steps: 16000
+    # Backward-compatible aggregate schedule used by the original log key.
+    warmup_steps: 3000
+    ramp_steps: 12000
+    initial_command_scale: 0.20
+    initial_domain_scale: 0.0
+
 obs_cfg: 
-  num_obs: 26
+  # 3 waypoint error + 3 cable vector + 3 payload velocity + 9 attitude matrix
+  # + 5 previous PX4 setpoint + 2 cable angles + 2 cable rates
+  # + 3 vehicle velocity + 3 body rates + 1 hover estimate
+  # + 2 commanded yaw-error sin/cos
+  # + 20 most recent raw actions (four 5-D actions).
+  num_obs: 56
+  # Critic = actor observation + normalized vehicle mass, payload mass,
+  # effective cable length, motor strength, action latency, hover estimate,
+  # actuator time constant and four per-motor imbalance factors.
+  num_privileged_obs: 67
   obs_scales:
-    rel_pos_xy: 0.3333333333333333
+    rel_pos_xy: 0.5
     rel_pos_z: 1.0
-    lin_vel_xy: 0.1
-    lin_vel_z: 0.3
+    cable_position: 1.5
+    # Typical payload speeds are below 2 m/s. Scaling by 0.5 makes drift
+    # visible early instead of reserving the full observation range for 10 m/s.
+    lin_vel_xy: 0.75
+    lin_vel_z: 0.75
+    vehicle_lin_vel: 0.5
+    body_rate: 0.2
     ang_vel_yaw: 0.3183098861837907
-    cable_angle: 0.66666667
-    cable_angle_vel: 0.1 
+    cable_angle: 2.0
+    cable_angle_vel: 0.5
+  # Noise is applied only to policy observations during training. Values are
+  # physical standard deviations before the observation scales above.
+  observation_noise:
+    enabled: true
+    rel_pos_std_m: 0.010
+    cable_position_std_m: 0.005
+    payload_velocity_std_mps: 0.025
+    vehicle_velocity_std_mps: 0.020
+    body_rate_std_rps: 0.010
+    hover_thrust_std: 0.002
+    attitude_matrix_std: 0.002
+    previous_setpoint_std: 0.002
+    cable_angle_std_deg: 0.30
+    cable_angle_rate_std_rps: 0.020
+    yaw_error_std_deg: 0.50
 
 reward_cfg:
-  yaw_lambda: -10.0 
+  yaw_lambda: -4.0
+  target_pos_lambda: 2.0
+  settle_radius: 0.5
+  payload_velocity_weight: 1.0
+  swing_angle_weight: 4.0
+  swing_rate_weight: 0.25
+  settling_bonus_scale: 1.0
+  settling_velocity_scale: 0.30
+  settling_angle_scale_deg: 10.0
+  settling_rate_scale: 0.40
+  global_swing_rate_weight: 0.1
+  smooth_quaternion_weight: 1.0
+  # The hard 25-degree action cone guarantees safety. These soft costs only
+  # discourage riding that limit; they must not make hovering a local optimum.
+  desired_tilt_reference_deg: 20.0
+  safe_desired_tilt_deg: 20.0
+  unsafe_tilt_normalization_deg: 5.0
+  safe_collective_thrust_min: 0.15
+  safe_collective_thrust_max: 0.70
+  progress_velocity_clip: 2.0
+  # At the 0.15 m waypoint boundary this requests 0.135 m/s, below the
+  # 0.15 m/s settle threshold; the far-field cap still permits fast travel.
+  target_velocity_gain: 0.9
+  target_velocity_max: 1.3
+  velocity_tracking_lambda: 0.75
+  near_velocity_tracking_lambda: 3.0
+  braking_radius: 0.75
+  braking_speed_scale: 0.35
   reward_scales:
-    target: 10.0 
-    smooth: -0.0001 
-    yaw: 0.01 
-    angular: -0.0002
-    crash: -10.0
+    target: 4.0
+    progress: 7.0
+    velocity_tracking: 2.0
+    settle: 4.0
+    braking: -1.5
+    waypoint: 100.0
+    swing: -0.8
+    smooth: -0.02
+    desired_tilt: -0.05
+    unsafe_desired_tilt: -2.0
+    thrust_saturation: -0.2
+    yaw: 0.50
+    angular: -0.002
+    crash: -100.0
     cable_angle_safety: 0.03
   unsafe_angle_penalty: 1.0
 
 command_cfg:
   num_commands: 3 
+  # Desired payload position ranges (world frame), not quadrotor position.
   pos_x_range: [-1.5, 1.5] 
   pos_y_range: [-1.5, 1.5]
   pos_z_range: [0.5, 1.5] 
+  # Consecutive targets are locally sampled inside the global workspace. This
+  # prevents a settled payload from receiving an instantaneous ~3 m jump that
+  # can trigger the position termination on the very next step.
+  max_waypoint_step_xy: 1.25
+  max_waypoint_step_z: 0.50
+  # Yaw is sampled locally and wrapped on S1. It shares the command curriculum
+  # so early training sees small heading changes before the full +/-180 deg.
+  yaw_range_deg: [-180.0, 180.0]
+  max_waypoint_step_yaw_deg: 60.0

@@ -1,0 +1,70 @@
+# Direct-run configuration for deployment/mavros_rl_node.py. Relative file
+# paths are resolved from this YAML directory. Replace this placeholder only
+# with a schema-v3 checkpoint that passed the full headless evaluation suite.
+checkpoint: ../logs/s1_waypoint_inertia_2026-07-26_01-22-19-812324/model_accepted.pt
+cfg_path: ../logs/s1_waypoint_inertia_2026-07-26_01-22-19-812324/cfgs.pkl
+device: cpu
+control_rate: 100.0
+state_timeout: 0.15
+# Start policy inference/setpoint pre-stream automatically. PX4 ignores these
+# setpoints outside OFFBOARD; switch to OFFBOARD manually after checking inputs.
+enable_on_start: true
+world_frame: map
+vehicle_odom_topic: /mavros/local_position/odom
+autopilot_state_topic: /mavros/state
+# nav_msgs/Odometry defines twist in child_frame_id. MAVROS publishes
+# local_position/odom with child_frame_id=base_link, so linear/angular velocity
+# are body-frame values; the node rotates only linear velocity into world ENU.
+vehicle_velocity_frame: body
+vehicle_child_frame: base_link
+payload_odom_topic: /payload/odom
+waypoints_topic: /flare/waypoints
+enable_topic: /flare/enable
+setpoint_topic: /mavros/setpoint_raw/attitude
+
+# Conservative first-test limits. PX4 runs its own attitude and rate loops.
+# /mavros/setpoint_raw/thrust_scaling must separately be 1.0.
+min_thrust: 0.10
+max_thrust: 0.80
+thrust_scale: 1.0
+thrust_offset: 0.0
+# Initial normalized hover thrust, analogous to PX4 MPC_THR_HOVER. The online
+# estimator below continuously moves the policy action-decoding center.
+hover_thrust: 0.5
+hover_estimator_enabled: true
+hover_estimator_min: 0.12
+hover_estimator_max: 0.65
+hover_estimator_time_constant: 1.0
+hover_estimator_accel_time_constant: 0.25
+hover_estimator_max_rate: 0.10
+hover_estimator_innovation_limit: 0.15
+hover_estimator_max_tilt_deg: 30.0
+hover_estimator_max_vertical_speed: 3.0
+hover_estimator_max_vertical_acceleration: 8.0
+hover_estimator_min_update_thrust: 0.12
+hover_estimator_max_update_thrust: 0.75
+# Project every policy quaternion onto this cone before it reaches MAVROS.
+# Keep this conservative for the first SITL/tethered tests.
+policy_max_tilt_angle_deg: 15.0
+# Independent fail-closed guard after projection.
+max_tilt_angle_deg: 15.0
+payload_velocity_alpha: 0.25
+# Reject corrupt/uninitialised tracker samples before they reach the policy.
+max_abs_position: 1000.0
+max_payload_speed: 20.0
+max_vehicle_speed: 20.0
+max_body_rate: 20.0
+
+at_target_distance: 0.15
+at_target_speed: 0.15
+at_target_angle_deg: 5.0
+at_target_angle_rate: 0.2
+at_target_yaw_error_deg: 8.0
+settle_hold_time: 0.25
+
+# Publish a supervised /flare/waypoints Path after verifying the real ENU
+# origin and payload height. An empty default prevents an accidental flight to
+# stale example coordinates. YAML entries may be [x,y,z] to hold the handover
+# heading or [x,y,z,yaw_deg]. For nav_msgs/Path, each Pose orientation supplies
+# yaw; an all-zero quaternion means hold the yaw captured when RL is enabled.
+waypoints: []

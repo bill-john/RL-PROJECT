@@ -2,25 +2,34 @@
 
 algorithm: 
   clip_param: 0.2 
-  desired_kl: 0.01 
-  entropy_coef: 0.002
-  gamma: 0.99 
-  lam: 0.95 
-  learning_rate: 0.0003 
+  desired_kl: 0.008
+  # At 100 Hz, gamma=0.99 forgets rewards on an approximately one-second time
+  # scale. These values preserve credit through a multi-second approach/settle.
+  entropy_coef: 0.0002
+  gamma: 0.999
+  lam: 0.995
+  learning_rate: 0.0002
   max_grad_norm: 1.0 
-  num_learning_epochs: 5 
-  num_mini_batches: 4 
-  schedule: adaptive 
+  num_learning_epochs: 4
+  num_mini_batches: 8
+  # The legacy adaptive scheduler repeatedly raised LR into the 1e-3--1e-2
+  # range when KL was small, destroying newly learned waypoint behavior.
+  schedule: fixed
   use_clipped_value_loss: True 
-  value_loss_coef: 1.0 
+  # Sparse crash/waypoint events have larger magnitude than the old rewards.
+  # A smaller critic coefficient prevents its gradients from consuming the
+  # shared global gradient clip and starving the actor update.
+  value_loss_coef: 0.1
         
 init_member_classes: {}
 
 policy: 
   activation: tanh 
-  actor_hidden_dims: [128, 128] 
-  critic_hidden_dims: [128, 128] 
-  init_noise_std: 1.0 
+  actor_hidden_dims: [256, 256, 128]
+  critic_hidden_dims: [256, 256, 128]
+  # Quaternion actions are decoded around the identity quaternion.  A smaller
+  # initial exploration scale avoids immediately commanding extreme attitudes.
+  init_noise_std: 0.02
 
 runner: 
   algorithm_class_name: PPO 
@@ -28,15 +37,54 @@ runner:
   experiment_name: with_cable_hovering
   load_run: -1 
   log_interval: 1 
-  max_iterations: 500 
-  num_steps_per_env: 100 
+  # Includes the five inertia increments appended after mass_change_1.00.
+  max_iterations: 1600
+  # Three seconds per rollout lets GAE carry waypoint/settling information
+  # across the approach instead of bootstrapping every one second.
+  num_steps_per_env: 300
   policy_class_name: ActorCritic 
   record_interval: -1 
   resume: False 
   resume_path: null
   run_name:  
-  runner_class_name: runner_class_name 
-  save_interval: 100 
+  runner_class_name: ManagedOnPolicyRunner
+  save_interval: 25
+  # Start from the exact action decoded as nominal hover + level attitude.
+  # PPO exploration then discovers motion around a physically stable baseline.
+  zero_init_actor_output: True
+  # This teacher is used only to initialize the neural actor. It is not part of
+  # the trained policy, evaluation, ROS deployment, or exported checkpoint.
+  teacher_pretrain_steps: 1000
+  teacher_pretrain_learning_rate: 0.001
+  # Prevent PPO from catastrophically forgetting the stable waypoint behavior.
+  # Targets are computed from rollout observations; no teacher enters checkpoints.
+  # The auxiliary teacher loss shares PPO's optimizer and decays smoothly on
+  # the fixed nominal task. It is fully gone before curriculum advancement.
+  teacher_aux_coefficient: 0.20
+  teacher_aux_decay_iterations: 60
+  teacher_action_loss_weights: [0.25, 0.05, 1.0, 1.0, 0.5]
+  # Quaternion-vector noise maps to roughly twice this value in attitude angle;
+  # a scalar 0.05 floor previously injected more noise than the settle gate.
+  initial_action_noise_std: [0.020, 0.002, 0.015, 0.015, 0.008]
+  min_action_noise_std: [0.008, 0.0005, 0.004, 0.004, 0.002]
+  max_action_noise_std: [0.050, 0.010, 0.040, 0.040, 0.020]
+  learning_rate_final: 0.00005
+  # Fixed horizon: increasing --max_iterations during resume must not rewind
+  # the cosine and raise the learning rate of an already-converged policy.
+  learning_rate_decay_iterations: 1200
+  training_management:
+    # Do not label a stage checkpoint "best" unless its frontier RMSE meets
+    # the same 0.65 m quality ceiling used by the integrated inertia course.
+    best_checkpoint_max_score: 0.65
+  checkpoint_score:
+    min_curriculum_factor: 1.0
+    # Full-command RMSE includes travel between successive random targets.
+    # Require throughput as well, so a stationary low-error policy cannot pass.
+    target_rmse_m: 0.65
+    target_settled_waypoints: 3.00
+    max_termination_rate: 0.02
+    target_yaw_error_deg: 10.0
+    consecutive_accepts: 3
 
-runner_class_name: OnPolicyRunner 
-seed: 1 
+runner_class_name: ManagedOnPolicyRunner
+seed: 1
